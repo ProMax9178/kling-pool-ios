@@ -1,4 +1,6 @@
 import Foundation
+import Combine
+import Security
 
 // MARK: - 钥匙串
 
@@ -103,9 +105,9 @@ final class PoolStore: ObservableObject {
             }
         }
 
-        var acc = KlingAccount(email: email, password: password, cookies: cookies,
-                               region: region, note: note)
-        let ok = await ensureLogin(&acc)
+        let seed = KlingAccount(email: email, password: password, cookies: cookies,
+                                region: region, note: note)
+        let (acc, ok) = await ensureLogin(seed)
         if let idx = accounts.firstIndex(where: { $0.email == email }) {
             accounts[idx] = acc
         } else {
@@ -123,39 +125,39 @@ final class PoolStore: ObservableObject {
     // MARK: 登录与额度
 
     /// cookie 能用就不重登，否则用密码重登
-    func ensureLogin(_ acc: inout KlingAccount) async -> Bool {
+    /// 返回更新后的账号和是否成功（不用 inout，避免跨 await 的并发问题）
+    func ensureLogin(_ input: KlingAccount) async -> (account: KlingAccount, ok: Bool) {
+        var acc = input
+
         // 1. 先试现有 cookie
-        if !acc.cookies.isEmpty {
-            if let p = try? await api.fetchPoints(acc) {
-                acc.points = p
-                acc.lastError = ""
-                return true
-            }
+        if !acc.cookies.isEmpty, let p = try? await api.fetchPoints(acc) {
+            acc.points = p
+            acc.lastError = ""
+            return (acc, true)
         }
+
         // 2. 用密码登录
         guard !acc.password.isEmpty else {
             acc.lastError = "cookie 失效且未保存密码"
-            return false
+            return (acc, false)
         }
+
         do {
             let r = try await api.login(email: acc.email, password: acc.password)
             guard r.ok else {
                 acc.lastError = r.message
                 acc.points = nil
-                return false
+                return (acc, false)
             }
             acc.cookies = r.cookies
             acc.lastLogin = Date().timeIntervalSince1970
-            if acc.region == "auto" {
-                acc.region = r.cookies.keys.contains { $0.contains("kuaishou") } ? "cn" : "cn"
-            }
             acc.points = try? await api.fetchPoints(acc)
             acc.lastError = ""
-            return true
+            return (acc, true)
         } catch {
             acc.lastError = error.localizedDescription
             acc.points = nil
-            return false
+            return (acc, false)
         }
     }
 
@@ -163,9 +165,8 @@ final class PoolStore: ObservableObject {
         refreshing = true
         defer { refreshing = false }
         for i in accounts.indices {
-            var acc = accounts[i]
-            let ok = await ensureLogin(&acc)
-            accounts[i] = acc
+            let (updated, _) = await ensureLogin(accounts[i])
+            accounts[i] = updated
         }
         persistAccounts()
     }
@@ -175,11 +176,10 @@ final class PoolStore: ObservableObject {
         defer { busy = false }
         var success = 0
         for i in accounts.indices {
-            var acc = accounts[i]
-            guard await ensureLogin(&acc) else {
-                accounts[i] = acc
-                continue
-            }
+            let (logged, ok) = await ensureLogin(accounts[i])
+            var acc = logged
+            accounts[i] = acc
+            guard ok else { continue }
             if (try? await api.claimDaily(acc)) == true { success += 1 }
             acc.points = (try? await api.fetchPoints(acc)) ?? acc.points
             accounts[i] = acc
